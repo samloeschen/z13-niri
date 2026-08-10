@@ -1,0 +1,31 @@
+input {
+    keyboard {
+        xkb {
+            options "ctrl:nocaps"
+        }
+        numlock
+    }
+
+    touchpad {
+        tap
+        dwt
+        drag-lock
+        natural-scroll
+        click-method "clickfinger"
+    }
+
+    mouse {}
+
+    // Keep the built-in touchscreen and pen mapped to the panel when an
+    // external display is connected. Niri follows output rotation for both.
+    tablet {
+        map-to-output "eDP-1"
+    }
+
+    touch {
+        map-to-output "eDP-1"
+    }
+
+    focus-follows-mouse
+    workspace-auto-back-and-forth
+}

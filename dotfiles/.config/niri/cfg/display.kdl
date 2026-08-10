@@ -1,0 +1,7 @@
+// Built-in panel defaults. z13-niri adjusts the refresh rate for AC power.
+
+output "eDP-1" {
+    mode "2560x1600@60.000"
+    scale 2
+    variable-refresh-rate
+}

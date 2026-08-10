@@ -1,0 +1,2 @@
+# Give only the active local session access to the Z13's built-in touchscreen.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", ATTRS{name}=="ELAN9008:00 04F3:43C7", TAG+="uaccess", SYMLINK+="input/z13-touchscreen"

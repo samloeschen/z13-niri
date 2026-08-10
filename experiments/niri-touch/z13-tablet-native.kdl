@@ -1,0 +1,3 @@
+// ROG Flow Z13 integration for niri with native touchscreen gestures.
+spawn-at-startup "z13-niri" "autorotate"
+spawn-at-startup "z13-niri" "tablet-watch"

@@ -1,0 +1,21 @@
+diff --git a/Main.qml b/Main.qml
+--- a/Main.qml
++++ b/Main.qml
+@@ -42,7 +42,7 @@ Rectangle {
+ 
+     // Fonts
+     property font fontMain: Qt.font({
+-        family: root.fontFamily || "Noto Sans",
++        family: config.fontFamily || "SF Pro Text",
+         pixelSize: 14 * scaleFactor
+     })
+ 
+@@ -101,7 +101,7 @@ Rectangle {
+         anchors.topMargin: parent.height * 0.11
+         anchors.horizontalCenter: parent.horizontalCenter
+ 
+-        width: Math.max(600 * scaleFactor, Math.min(parent.width * 0.70, 550 * scaleFactor))
++        width: Math.max(600 * scaleFactor, Math.min(parent.width * 0.70, 850 * scaleFactor))
+         height: 130 * scaleFactor
+         radius: root.configRadiusL
+         color: root.mSurface

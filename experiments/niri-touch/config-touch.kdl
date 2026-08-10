@@ -1,0 +1,12 @@
+// Experimental touchscreen-gesture config. Stock config.kdl remains unchanged.
+include "./cfg/animation.kdl"
+include "./cfg/autostart.kdl"
+include "./cfg/keybinds-touch.kdl"
+include "./cfg/input.kdl"
+include "./cfg/display.kdl"
+include "./cfg/layout.kdl"
+include "./cfg/rules.kdl"
+include "./cfg/misc.kdl"
+include "./cfg/z13-tablet-native.kdl"
+
+include "noctalia.kdl"

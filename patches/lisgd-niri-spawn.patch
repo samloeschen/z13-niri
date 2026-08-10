@@ -1,0 +1,124 @@
+diff --git a/lisgd.c b/lisgd.c
+index d3dcbda..f68a938 100644
+--- a/lisgd.c
++++ b/lisgd.c
+@@ -1,5 +1,6 @@
+ #include <errno.h>
+ #include <fcntl.h>
++#include <limits.h>
+ #include <libinput.h>
+ #include <math.h>
+ #include <signal.h>
+@@ -100,6 +101,7 @@ static int libinput_fd = -1;
+ static ino_t last_inode = 0; // Track inode for debugging
+ static bool last_init_success = false;
+ static int active_devices = 0; // Track number of active touchscreen devices
++static char target_device_marker;
+ 
+ void
+ die(char *msg)
+@@ -241,6 +243,42 @@ libinputcloserestricted(int fd, void *user_data __attribute__((unused)))
+     close(fd);
+ }
+ 
++static bool
++istargetdevice(struct libinput_device *dev)
++{
++    char resolved[PATH_MAX];
++    const char *basename;
++    const char *sysname = libinput_device_get_sysname(dev);
++
++    if (!sysname || !realpath(device, resolved)) return false;
++    basename = strrchr(resolved, '/');
++    return basename && strcmp(basename + 1, sysname) == 0;
++}
++
++static void
++configuredevice(struct libinput_device *dev)
++{
++    const char *name = libinput_device_get_name(dev);
++    bool target = istargetdevice(dev)
++        && libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TOUCH);
++
++    if (target) {
++        libinput_device_set_user_data(dev, &target_device_marker);
++        active_devices++;
++        if (libinput_device_config_send_events_set_mode(dev, LIBINPUT_CONFIG_SEND_EVENTS_ENABLED)
++            != LIBINPUT_CONFIG_STATUS_SUCCESS && verbose) {
++            fprintf(stderr, "Failed to enable target touchscreen %s\n", name ? name : "unknown");
++        }
++        if (verbose) fprintf(stderr, "Target touchscreen added: %s\n", name ? name : "unknown");
++    } else {
++        enum libinput_config_send_events_mode modes =
++            libinput_device_config_send_events_get_modes(dev);
++        if (modes & LIBINPUT_CONFIG_SEND_EVENTS_DISABLED) {
++            libinput_device_config_send_events_set_mode(dev, LIBINPUT_CONFIG_SEND_EVENTS_DISABLED);
++        }
++    }
++}
++
+ Swipe
+ swipereorient(Swipe swipe, int orientation) {
+     while (orientation > 0) {
+@@ -469,18 +507,7 @@ init_libinput(void) {
+         while ((event = libinput_get_event(li))) {
+             if (libinput_event_get_type(event) == LIBINPUT_EVENT_DEVICE_ADDED) {
+                 struct libinput_device *dev = libinput_event_get_device(event);
+-                const char *name = libinput_device_get_name(dev);
+-                if (libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TOUCH)) {
+-                    active_devices++;
+-                    if (verbose) fprintf(stderr, "Device added: %s (touchscreen)\n", name ? name : "unknown");
+-                    if (name && strstr(name, "IPTSD Virtual Touchscreen")) {
+-                        if (verbose) fprintf(stderr, "Target touchscreen found: %s\n", name);
+-                    }
+-                }
+-                // Enable events
+-                if (libinput_device_config_send_events_set_mode(dev, LIBINPUT_CONFIG_SEND_EVENTS_ENABLED) != LIBINPUT_CONFIG_STATUS_SUCCESS) {
+-                    if (verbose) fprintf(stderr, "Failed to set event mode for %s\n", name ? name : "unknown");
+-                }
++                configuredevice(dev);
+             }
+             libinput_event_destroy(event);
+         }
+@@ -633,17 +660,8 @@ run(void) {
+                 switch (libinput_event_get_type(event)) {
+                     case LIBINPUT_EVENT_DEVICE_ADDED: {
+                         struct libinput_device *dev = libinput_event_get_device(event);
+-                        const char *name = libinput_device_get_name(dev);
+-                        if (libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TOUCH)) {
+-                            active_devices++;
+-                            if (verbose) fprintf(stderr, "Device added: %s (touchscreen), active_devices=%d\n", name ? name : "unknown", active_devices);
+-                            if (name && strstr(name, "IPTSD Virtual Touchscreen")) {
+-                                if (verbose) fprintf(stderr, "Target touchscreen found: %s\n", name);
+-                            }
+-                            // Enable events
+-                            if (libinput_device_config_send_events_set_mode(dev, LIBINPUT_CONFIG_SEND_EVENTS_ENABLED) != LIBINPUT_CONFIG_STATUS_SUCCESS) {
+-                                if (verbose) fprintf(stderr, "Failed to set event mode for %s\n", name ? name : "unknown");
+-                            }
++                        configuredevice(dev);
++                        if (libinput_device_get_user_data(dev) == &target_device_marker) {
+                             last_init_success = true;
+                         }
+                         break;
+@@ -651,10 +669,10 @@ run(void) {
+                     case LIBINPUT_EVENT_DEVICE_REMOVED: {
+                         struct libinput_device *dev = libinput_event_get_device(event);
+                         const char *name = libinput_device_get_name(dev);
+-                        if (libinput_device_has_capability(dev, LIBINPUT_DEVICE_CAP_TOUCH)) {
++                        if (libinput_device_get_user_data(dev) == &target_device_marker) {
+                             active_devices--;
+                             if (active_devices < 0) active_devices = 0;
+-                            if (verbose) fprintf(stderr, "Device removed: %s (touchscreen), active_devices=%d\n", name ? name : "unknown", active_devices);
++                            if (verbose) fprintf(stderr, "Target touchscreen removed: %s, active_devices=%d\n", name ? name : "unknown", active_devices);
+                             if (active_devices == 0) {
+                                 last_init_success = false;
+                             }
+@@ -757,8 +775,6 @@ main(int argc, char *argv[])
+     gestsarr = NULL;
+     gestsarrlen = 0;
+     prctl(PR_SET_NAME, "lisgd");
+-    prctl(PR_SET_PDEATHSIG, SIGTERM);
+-    prctl(PR_SET_PDEATHSIG, SIGKILL);
+ 
+     for (i = 1; i < argc; i++) {
+         if (!strcmp(argv[i], "-v")) {

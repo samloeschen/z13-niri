@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+target=/usr/share/sddm/themes/sddm-noctalia/Assets/current-wallpaper
+wallpaper=${NOCTALIA_WALLPAPER_PATH:-}
+
+if [ -z "$wallpaper" ]; then
+    wallpaper=$(noctalia msg wallpaper-get)
+fi
+
+if [ ! -r "$wallpaper" ]; then
+    printf 'Cannot read Noctalia wallpaper: %s\n' "$wallpaper" >&2
+    exit 1
+fi
+
+/usr/bin/cp -- "$wallpaper" "$target"

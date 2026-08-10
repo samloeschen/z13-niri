@@ -1,0 +1,912 @@
+#!/usr/bin/env bash
+# Tablet integration for the 2025 ROG Flow Z13 (GZ302EA) on niri.
+set -u
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/z13-niri"
+XDG_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
+XDG_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+STATE_FILE="${Z13_NIRI_STATE:-$CONFIG_DIR/rotation-enabled}"
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    RUNTIME_DIR="$XDG_RUNTIME_DIR/z13-niri"
+else
+    RUNTIME_DIR="/tmp/z13-niri-$UID"
+fi
+ORIENTATION_FILE="$RUNTIME_DIR/orientation"
+TABLET_FILE="$RUNTIME_DIR/tablet-mode"
+OSK_PID_FILE="$RUNTIME_DIR/squeekboard.pid"
+OSK_VISIBLE_FILE="$RUNTIME_DIR/osk-visible"
+TABLET_DEVICE="${Z13_NIRI_TABLET_DEVICE:-/dev/input/by-path/platform-asus-nb-wmi-event}"
+DATA_DIR="${Z13_NIRI_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/z13-niri}"
+DOTFILES_DIR="$DATA_DIR/dotfiles"
+MIME_DEFAULTS_FILE="$DATA_DIR/mime-defaults.list"
+KCONFIG_SETTINGS_FILE="$DATA_DIR/kconfig-settings.list"
+LIBEXEC_DIR="${Z13_NIRI_LIBEXEC_DIR:-$HOME/.local/lib/z13-niri}"
+TABLET_READER="${Z13_NIRI_TABLET_READER:-$LIBEXEC_DIR/tabletmode}"
+GESTURE_BIN="${Z13_NIRI_GESTURE_BIN:-$LIBEXEC_DIR/lisgd}"
+TOUCH_DEVICE="${Z13_NIRI_TOUCH_DEVICE:-/dev/input/z13-touchscreen}"
+if [ -x "$LIBEXEC_DIR/squeekboard" ]; then
+    DEFAULT_OSK_BIN="$LIBEXEC_DIR/squeekboard"
+else
+    DEFAULT_OSK_BIN=squeekboard
+fi
+OSK_BIN="${Z13_NIRI_OSK_BIN:-$DEFAULT_OSK_BIN}"
+OSK_LAYOUT="${Z13_NIRI_OSK_LAYOUT:-terminal}"
+AC_ONLINE_FILE="${Z13_NIRI_AC_ONLINE_FILE:-/sys/class/power_supply/AC0/online}"
+REFRESH_MODE_AC="${Z13_NIRI_REFRESH_MODE_AC:-2560x1600@180.000}"
+REFRESH_MODE_BAT="${Z13_NIRI_REFRESH_MODE_BAT:-2560x1600@60.000}"
+
+OSK_BUS=sm.puri.OSK0
+OSK_PATH=/sm/puri/OSK0
+
+_have() { command -v "$1" >/dev/null 2>&1; }
+_log() {
+    [ "${Z13_NIRI_DEBUG:-0}" = 1 ] && printf '[z13-niri %(%T)T] %s\n' -1 "$*" >&2
+    return 0
+}
+_notify() {
+    _have notify-send && notify-send -i input-tablet "ROG Flow Z13" "$1" >/dev/null 2>&1
+    return 0
+}
+_prepare_dirs() {
+    umask 077
+    mkdir -p "$CONFIG_DIR" "$RUNTIME_DIR" || return 1
+    [ -O "$RUNTIME_DIR" ] || {
+        printf 'z13-niri: runtime directory is not owned by this user: %s\n' "$RUNTIME_DIR" >&2
+        return 1
+    }
+    chmod 700 "$RUNTIME_DIR"
+}
+
+_dotfile_target() {
+    case "$1" in
+        .config/*) printf '%s/%s' "$XDG_CONFIG_DIR" "${1#.config/}" ;;
+        .local/share/*) printf '%s/%s' "$XDG_DATA_DIR" "${1#.local/share/}" ;;
+        *) printf '%s/%s' "$HOME" "$1" ;;
+    esac
+}
+
+_deploy_dotfiles() {
+    local source_file relative_path target_file template_dir
+    [ -d "$DOTFILES_DIR" ] || {
+        printf 'z13-niri: managed configuration is missing; run install.sh first\n' >&2
+        return 1
+    }
+
+    template_dir="$XDG_CONFIG_DIR/noctalia/templates/sublime-text"
+    if [ -L "$template_dir" ]; then
+        rm -- "$template_dir" || return 1
+    fi
+
+    DEPLOYED_FILES=0
+    CHANGED_FILES=0
+    while IFS= read -r -d '' source_file; do
+        relative_path=${source_file#"$DOTFILES_DIR/"}
+        target_file=$(_dotfile_target "$relative_path")
+        DEPLOYED_FILES=$((DEPLOYED_FILES + 1))
+        if ! cmp -s "$source_file" "$target_file"; then
+            install -Dm644 "$source_file" "$target_file" || return 1
+            CHANGED_FILES=$((CHANGED_FILES + 1))
+            printf 'Installed %s\n' "$target_file"
+        fi
+    done < <(find "$DOTFILES_DIR" -type f -print0)
+}
+
+_apply_kconfig() {
+    local config_file group key value current
+    [ -r "$KCONFIG_SETTINGS_FILE" ] || return 1
+    while IFS='|' read -r config_file group key value; do
+        [ -n "$config_file" ] || continue
+        [[ "$config_file" = \#* ]] && continue
+        current=$(kreadconfig6 --file "$config_file" --group "$group" --key "$key" 2>/dev/null)
+        if [ "$current" != "$value" ]; then
+            kwriteconfig6 --file "$config_file" --group "$group" --key "$key" "$value" || return 1
+        fi
+    done < "$KCONFIG_SETTINGS_FILE"
+}
+
+_apply_mime_defaults() {
+    local mime_type desktop_file current
+    [ -r "$MIME_DEFAULTS_FILE" ] || return 1
+    while IFS='=' read -r mime_type desktop_file; do
+        [ -n "$mime_type" ] || continue
+        [[ "$mime_type" = \#* ]] && continue
+        current=$(xdg-mime query default "$mime_type" 2>/dev/null)
+        if [ "$current" != "$desktop_file" ]; then
+            xdg-mime default "$desktop_file" "$mime_type" || return 1
+        fi
+    done < "$MIME_DEFAULTS_FILE"
+}
+
+_apply_desktop_state() {
+    local color_dir color_link
+    color_dir="$XDG_DATA_DIR/color-schemes"
+    color_link="$color_dir/Noctalia.colors"
+    mkdir -p "$color_dir" || return 1
+    if [ "$(readlink "$color_link" 2>/dev/null)" != noctalia.colors ]; then
+        ln -sfn noctalia.colors "$color_link" || return 1
+    fi
+
+    systemctl --user mask --now mako.service >/dev/null 2>&1 || return 1
+    busctl --user call org.freedesktop.DBus /org/freedesktop/DBus \
+        org.freedesktop.DBus ReloadConfig >/dev/null || return 1
+    busctl --user call org.freedesktop.DBus /org/freedesktop/DBus \
+        org.freedesktop.DBus StartServiceByName su org.freedesktop.FileManager1 0 \
+        >/dev/null || return 1
+
+    dbus-update-activation-environment --systemd \
+        GTK_MODULES=colorreload-gtk-module \
+        GTK_USE_PORTAL=1 \
+        QT_QPA_PLATFORM=wayland \
+        QT_QPA_PLATFORMTHEME=kde \
+        QT_WAYLAND_DISABLE_WINDOWDECORATION=1 >/dev/null || return 1
+
+    gsettings set sm.puri.Squeekboard layout-shape-changes-to-fit-panel true || return 1
+    gsettings set sm.puri.Squeekboard scale-in-horizontal-screen-orientation 1.0 || return 1
+    kbuildsycoca6 --noincremental >/dev/null || return 1
+}
+
+_read_file() {
+    local value
+    if [ -r "$1" ]; then
+        IFS= read -r value < "$1" || value="${2:-}"
+    else
+        value="${2:-}"
+    fi
+    printf '%s' "$value"
+}
+
+_enabled() { [ "$(_read_file "$STATE_FILE" 1)" != 0 ]; }
+_tablet_mode() { [ "$(_read_file "$TABLET_FILE" 0)" = 1 ]; }
+_osk_desired() { [ "$(_read_file "$OSK_VISIBLE_FILE" 0)" = 1 ]; }
+
+_panel() {
+    niri msg --json outputs 2>/dev/null | jq -r '
+        keys as $outputs
+        | (($outputs | map(select(startswith("eDP-"))) | first)
+           // ($outputs | first)
+           // empty)
+    ' 2>/dev/null
+}
+
+_on_ac() { [ "$(_read_file "$AC_ONLINE_FILE" 0)" = 1 ]; }
+
+_set_refresh_mode() {
+    local panel
+    panel=$(_panel)
+    [ -n "$panel" ] || {
+        _log "no output available for mode $1"
+        return 0
+    }
+    _log "setting $panel mode to $1"
+    niri msg output "$panel" mode "$1" >/dev/null 2>&1
+}
+
+_transform() {
+    case "$1" in
+        normal) printf 'normal' ;;
+        left-up) printf '%s' "${Z13_NIRI_LEFT_TRANSFORM:-90}" ;;
+        bottom-up) printf '180' ;;
+        right-up) printf '%s' "${Z13_NIRI_RIGHT_TRANSFORM:-270}" ;;
+        *) return 1 ;;
+    esac
+}
+
+_set_transform() {
+    local panel
+    panel=$(_panel)
+    [ -n "$panel" ] || {
+        _log "no output available for transform $1"
+        return 0
+    }
+    _log "setting $panel transform to $1"
+    niri msg output "$panel" transform "$1" >/dev/null 2>&1
+}
+
+_apply_orientation_unlocked() {
+    local transform
+    _enabled || return 0
+    _tablet_mode || return 0
+    transform=$(_transform "$1") || {
+        _log "ignoring unknown orientation: $1"
+        return 0
+    }
+    _set_transform "$transform"
+}
+
+_apply_orientation() {
+    printf '%s\n' "$1" > "$ORIENTATION_FILE"
+    exec 8> "$RUNTIME_DIR/mode.lock"
+    flock -x 8
+    _apply_orientation_unlocked "$1"
+    flock -u 8
+    exec 8>&-
+}
+
+_reset_rotation() { _set_transform normal; }
+
+_osk_pid() {
+    local pid
+    pid=$(_read_file "$OSK_PID_FILE")
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "$pid"
+}
+_osk_running() {
+    local pid name
+    pid=$(_osk_pid) || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    name=$(_read_file "/proc/$pid/comm")
+    [[ "$name" = squeekboard* ]]
+}
+_osk_wait() {
+    local attempt
+    for ((attempt = 0; attempt < 30; attempt++)); do
+        busctl --user get-property "$OSK_BUS" "$OSK_PATH" "$OSK_BUS" Visible >/dev/null 2>&1 \
+            && return 0
+        sleep 0.1
+    done
+    return 1
+}
+_osk_start() {
+    local pid
+    if _osk_running; then
+        _osk_wait
+        return
+    fi
+    if [[ "$OSK_BIN" = */* ]]; then
+        [ -x "$OSK_BIN" ]
+    else
+        _have "$OSK_BIN"
+    fi || {
+        _notify "Install squeekboard to enable the on-screen keyboard"
+        return 1
+    }
+    _log "starting $OSK_BIN"
+    SQUEEKBOARD_FORCE_LAYOUT="$OSK_LAYOUT" setsid "$OSK_BIN" 9>&- 8>&- >/dev/null 2>&1 &
+    pid=$!
+    printf '%s\n' "$pid" > "$OSK_PID_FILE"
+    if ! _osk_wait; then
+        kill "$pid" 2>/dev/null || true
+        rm -f "$OSK_PID_FILE"
+        _log "squeekboard did not acquire its D-Bus interface"
+        return 1
+    fi
+}
+_osk_force() {
+    busctl --user call "$OSK_BUS" "$OSK_PATH" "$OSK_BUS" SetVisible b "$1" >/dev/null 2>&1
+}
+_osk_visible() {
+    local visible
+    visible=$(busctl --user get-property "$OSK_BUS" "$OSK_PATH" "$OSK_BUS" Visible 2>/dev/null) \
+        || return 1
+    [[ "$visible" = *true ]]
+}
+_osk_stop() {
+    local pid
+    if _osk_running; then
+        _osk_force false || true
+        pid=$(_osk_pid)
+        kill "$pid" 2>/dev/null || true
+    fi
+    rm -f "$OSK_PID_FILE"
+}
+
+_enter_tablet() {
+    exec 8> "$RUNTIME_DIR/mode.lock"
+    flock -x 8
+    printf '1\n' > "$TABLET_FILE"
+    printf '0\n' > "$OSK_VISIBLE_FILE"
+    _apply_orientation_unlocked "$(_read_file "$ORIENTATION_FILE" normal)"
+    flock -u 8
+    exec 8>&-
+    if ! _tablet_mode; then
+        _osk_stop
+        return 0
+    fi
+}
+
+_leave_tablet() {
+    exec 8> "$RUNTIME_DIR/mode.lock"
+    flock -x 8
+    printf '0\n' > "$TABLET_FILE"
+    printf '0\n' > "$OSK_VISIBLE_FILE"
+    _reset_rotation
+    flock -u 8
+    exec 8>&-
+    _osk_stop
+}
+
+_query_tablet_mode() {
+    local status
+    _have evtest || return 1
+    [ -r "$TABLET_DEVICE" ] || return 1
+    evtest --query "$TABLET_DEVICE" EV_SW SW_TABLET_MODE >/dev/null 2>&1
+    status=$?
+    case "$status" in
+        10) printf 'tablet' ;;
+        0) printf 'laptop' ;;
+        *) return 1 ;;
+    esac
+}
+
+_keyboard_attached() {
+    local product vendor
+    for product in /sys/bus/usb/devices/*/idProduct; do
+        [ -r "$product" ] || continue
+        [ "$(_read_file "$product")" = 1a30 ] || continue
+        vendor="${product%/*}/idVendor"
+        [ "$(_read_file "$vendor")" = 0b05 ] && return 0
+    done
+    return 1
+}
+
+cmd_mode() {
+    local mode="${1:-sync}"
+    _prepare_dirs
+    if [ "$mode" = sync ]; then
+        mode=$(_query_tablet_mode) || {
+            if _keyboard_attached; then mode=laptop; else mode=tablet; fi
+            _log "tablet switch query unavailable; inferred $mode from keyboard attachment"
+        }
+    fi
+
+    case "$mode" in
+        tablet)
+            _log "entering tablet mode"
+            _enter_tablet
+            [ "${2:-}" = quiet ] || _notify "Tablet mode enabled"
+            ;;
+        laptop)
+            _log "entering laptop mode"
+            _leave_tablet
+            [ "${2:-}" = quiet ] || _notify "Laptop mode enabled"
+            ;;
+        *)
+            printf 'z13-niri: mode must be tablet, laptop, or sync\n' >&2
+            return 2
+            ;;
+    esac
+}
+
+cmd_autorotate() {
+    local line orientation
+    _have monitor-sensor || {
+        printf 'z13-niri: monitor-sensor is missing (install iio-sensor-proxy)\n' >&2
+        return 1
+    }
+    _prepare_dirs
+    exec 9> "$RUNTIME_DIR/autorotate.lock"
+    flock -n 9 || return 0
+    printf 'normal\n' > "$ORIENTATION_FILE"
+
+    while :; do
+        while IFS= read -r line; do
+            orientation=""
+            if [[ "$line" =~ orientation[[:space:]]changed:[[:space:]]([a-z-]+) ]]; then
+                orientation="${BASH_REMATCH[1]}"
+            elif [[ "$line" =~ \(orientation:[[:space:]]([a-z-]+) ]]; then
+                orientation="${BASH_REMATCH[1]}"
+            fi
+            [ -n "$orientation" ] && _apply_orientation "$orientation"
+        done < <(
+            exec 9>&-
+            exec stdbuf -oL monitor-sensor --accel 2>/dev/null
+        )
+        _log "monitor-sensor exited; reconnecting"
+        sleep 2
+    done
+}
+
+cmd_tablet_watch() {
+    local state first=1 quiet apply
+    [ -x "$TABLET_READER" ] || {
+        printf 'z13-niri: tablet switch reader is missing: %s\n' "$TABLET_READER" >&2
+        return 1
+    }
+    _prepare_dirs
+    exec 9> "$RUNTIME_DIR/tablet-watch.lock"
+    flock -n 9 || return 0
+
+    while :; do
+        while IFS= read -r state; do
+            quiet=""
+            apply=0
+            if [ "$first" = 1 ]; then
+                quiet=quiet
+                apply=1
+                first=0
+            fi
+            case "$state" in
+                1)
+                    if [ "$apply" = 1 ] || ! _tablet_mode; then
+                        cmd_mode tablet "$quiet"
+                    fi
+                    ;;
+                0) if [ "$apply" = 1 ] || _tablet_mode; then cmd_mode laptop "$quiet"; fi ;;
+            esac
+        done < <(
+            exec 9>&-
+            exec "$TABLET_READER" "$TABLET_DEVICE" 2>/dev/null
+        )
+        _log "tablet switch reader exited; reconnecting"
+        sleep 2
+    done
+}
+
+cmd_osk_watch() {
+    _prepare_dirs
+    exec 9> "$RUNTIME_DIR/osk-watch.lock"
+    flock -n 9 || return 0
+
+    # Toggle actions update the OSK immediately; this loop only repairs drift.
+    while sleep 2; do
+        _tablet_mode || continue
+        if _osk_desired; then
+            _osk_start || continue
+            _osk_visible || _osk_force true || true
+        elif _osk_running; then
+            _osk_stop
+        fi
+    done
+}
+
+cmd_refresh_sync() {
+    case "${1:-auto}" in
+        auto) if _on_ac; then _set_refresh_mode "$REFRESH_MODE_AC"; else _set_refresh_mode "$REFRESH_MODE_BAT"; fi ;;
+        ac) _set_refresh_mode "$REFRESH_MODE_AC" ;;
+        battery) _set_refresh_mode "$REFRESH_MODE_BAT" ;;
+        *)
+            printf 'z13-niri: refresh-sync mode must be auto, ac, or battery\n' >&2
+            return 2
+            ;;
+    esac
+}
+
+cmd_refresh_watch() {
+    local line
+    _have udevadm || {
+        printf 'z13-niri: udevadm is missing\n' >&2
+        return 1
+    }
+    _prepare_dirs
+    exec 9> "$RUNTIME_DIR/refresh-watch.lock"
+    flock -n 9 || return 0
+    cmd_refresh_sync auto
+
+    while :; do
+        while IFS= read -r line; do
+            case "$line" in
+                *"/power_supply/AC0 "*) cmd_refresh_sync auto ;;
+            esac
+        done < <(
+            exec 9>&-
+            exec udevadm monitor --kernel --subsystem-match=power_supply 2>/dev/null
+        )
+        _log "power-supply monitor exited; reconnecting"
+        sleep 2
+    done
+}
+
+cmd_gestures() {
+    [ -x "$GESTURE_BIN" ] || {
+        printf 'z13-niri: gesture reader is missing: %s\n' "$GESTURE_BIN" >&2
+        return 1
+    }
+    [ -r "$TOUCH_DEVICE" ] || {
+        printf 'z13-niri: touchscreen is not readable: %s (run install-system.sh)\n' "$TOUCH_DEVICE" >&2
+        return 1
+    }
+    _prepare_dirs
+    exec 9> "$RUNTIME_DIR/gestures.lock"
+    flock -n 9 || return 0
+    exec "$GESTURE_BIN" \
+        -d "$TOUCH_DEVICE" \
+        -m 800 \
+        -t 125 \
+        -r 30 \
+        -s 2 \
+        -g '1,LR,L,*,R,niri msg action focus-column-left' \
+        -g '1,ULDR,L,*,R,niri msg action focus-column-left' \
+        -g '1,RL,R,*,R,niri msg action focus-column-right' \
+        -g '1,URDL,R,*,R,niri msg action focus-column-right' \
+        -g '1,DU,B,*,R,z13-niri keyboard-toggle' \
+        -g '3,DU,*,*,R,niri msg action maximize-column' \
+        -g '4,DU,*,*,R,niri msg action open-overview' \
+        -g '4,UD,*,*,R,niri msg action close-overview'
+}
+
+cmd_rotate_toggle() {
+    local message
+    _prepare_dirs
+    exec 8> "$RUNTIME_DIR/mode.lock"
+    flock -x 8
+    if _enabled; then
+        printf '0\n' > "$STATE_FILE"
+        _reset_rotation
+        message="Automatic rotation disabled"
+    else
+        printf '1\n' > "$STATE_FILE"
+        _apply_orientation_unlocked "$(_read_file "$ORIENTATION_FILE" normal)"
+        message="Automatic rotation enabled"
+    fi
+    flock -u 8
+    exec 8>&-
+    _notify "$message"
+}
+
+cmd_keyboard_toggle() {
+    _tablet_mode || {
+        _notify "The on-screen keyboard is limited to tablet mode"
+        return 0
+    }
+    _prepare_dirs
+    exec 8> "$RUNTIME_DIR/osk-visible.lock"
+    flock -x 8
+    if _osk_desired; then
+        printf '0\n' > "$OSK_VISIBLE_FILE"
+        _osk_stop
+        flock -u 8
+        exec 8>&-
+        return 0
+    else
+        printf '1\n' > "$OSK_VISIBLE_FILE"
+    fi
+    _osk_start || {
+        flock -u 8
+        return 1
+    }
+    _osk_force true || true
+    flock -u 8
+    exec 8>&-
+}
+
+cmd_setup() {
+    local config="${NIRI_CONFIG:-$XDG_CONFIG_DIR/niri/config.kdl}"
+    local portal_source="$DOTFILES_DIR/.config/xdg-desktop-portal/niri-portals.conf"
+    local portal_target="$XDG_CONFIG_DIR/xdg-desktop-portal/niri-portals.conf"
+    local portal_changed=false
+
+    mkdir -p "$CONFIG_DIR" || return 1
+    chmod 700 "$CONFIG_DIR" || return 1
+    if [ ! -f "$STATE_FILE" ]; then
+        printf '1\n' > "$STATE_FILE" || return 1
+        chmod 600 "$STATE_FILE" || return 1
+    fi
+
+    cmp -s "$portal_source" "$portal_target" || portal_changed=true
+    _deploy_dotfiles || return 1
+    rm -f "$XDG_CONFIG_DIR/gtk-4.0/colors.css" || return 1
+    _apply_kconfig || return 1
+    _apply_mime_defaults || return 1
+    _apply_desktop_state || return 1
+
+    niri validate -c "$config" || return 1
+    if [ "$portal_changed" = true ]; then
+        systemctl --user restart xdg-desktop-portal.service || return 1
+    fi
+    if [ -n "${NIRI_SOCKET:-}" ]; then
+        niri msg action load-config-file >/dev/null || return 1
+    fi
+    if noctalia msg status >/dev/null 2>&1; then
+        noctalia msg config-reload >/dev/null || return 1
+        if [ -r /usr/share/sddm/themes/sddm-noctalia/template.conf ]; then
+            noctalia msg templates-apply >/dev/null || return 1
+        else
+            printf 'SDDM template is not installed yet; run install-system.sh.\n' >&2
+        fi
+        "$HOME/.local/bin/noctalia-sync-gtk3-colors" || return 1
+    fi
+
+    printf 'Desktop configuration is current: %s files managed, %s changed.\n' \
+        "$DEPLOYED_FILES" "$CHANGED_FILES"
+}
+
+_check_managed_dotfiles() {
+    local source_file relative_path target_file count=0 drift=0
+    [ -d "$DOTFILES_DIR" ] || {
+        printf '  [missing] managed configuration payload: %s\n' "$DOTFILES_DIR"
+        return 1
+    }
+    while IFS= read -r -d '' source_file; do
+        relative_path=${source_file#"$DOTFILES_DIR/"}
+        target_file=$(_dotfile_target "$relative_path")
+        count=$((count + 1))
+        if ! cmp -s "$source_file" "$target_file"; then
+            printf '  [drift] %s\n' "$target_file"
+            drift=$((drift + 1))
+        fi
+    done < <(find "$DOTFILES_DIR" -type f -print0)
+    if [ "$drift" -eq 0 ]; then
+        printf '  [ok] managed desktop files: %s\n' "$count"
+        return 0
+    fi
+    printf '  [missing] managed desktop file drift: %s of %s\n' "$drift" "$count"
+    return 1
+}
+
+_check_managed_commands() {
+    local command drift=0
+    for command in z13-niri noctalia-sync-gtk3-colors noctalia-sync-sddm-wallpaper; do
+        if ! cmp -s "$DATA_DIR/bin/$command" "$HOME/.local/bin/$command"; then
+            printf '  [drift] managed command: %s\n' "$HOME/.local/bin/$command"
+            drift=$((drift + 1))
+        fi
+    done
+    if [ "$drift" -eq 0 ]; then
+        printf '  [ok] managed commands: 3\n'
+        return 0
+    fi
+    return 1
+}
+
+_check_managed_system_files() {
+    local system_dir="$DATA_DIR/system" source_file relative_path target_file count=0 drift=0
+    [ -d "$system_dir" ] || {
+        printf '  [missing] managed system configuration payload: %s\n' "$system_dir"
+        return 1
+    }
+    while IFS= read -r -d '' source_file; do
+        relative_path=${source_file#"$system_dir/"}
+        target_file="/$relative_path"
+        count=$((count + 1))
+        if ! cmp -s "$source_file" "$target_file"; then
+            printf '  [drift] system configuration: %s\n' "$target_file"
+            drift=$((drift + 1))
+        fi
+    done < <(find "$system_dir" -type f -print0)
+    if [ "$drift" -eq 0 ]; then
+        printf '  [ok] managed system files: %s\n' "$count"
+        return 0
+    fi
+    return 1
+}
+
+_check_mime_defaults() {
+    local mime_type desktop_file current count=0 drift=0
+    [ -r "$MIME_DEFAULTS_FILE" ] || return 1
+    while IFS='=' read -r mime_type desktop_file; do
+        [ -n "$mime_type" ] || continue
+        [[ "$mime_type" = \#* ]] && continue
+        count=$((count + 1))
+        current=$(xdg-mime query default "$mime_type" 2>/dev/null)
+        if [ "$current" != "$desktop_file" ]; then
+            printf '  [drift] MIME %s: %s (wanted %s)\n' \
+                "$mime_type" "${current:-unset}" "$desktop_file"
+            drift=$((drift + 1))
+        fi
+    done < "$MIME_DEFAULTS_FILE"
+    if [ "$drift" -eq 0 ]; then
+        printf '  [ok] MIME defaults: %s\n' "$count"
+        return 0
+    fi
+    return 1
+}
+
+_check_kconfig() {
+    local config_file group key value current count=0 drift=0
+    [ -r "$KCONFIG_SETTINGS_FILE" ] || return 1
+    while IFS='|' read -r config_file group key value; do
+        [ -n "$config_file" ] || continue
+        [[ "$config_file" = \#* ]] && continue
+        count=$((count + 1))
+        current=$(kreadconfig6 --file "$config_file" --group "$group" --key "$key" 2>/dev/null)
+        if [ "$current" != "$value" ]; then
+            printf '  [drift] %s [%s] %s: %s (wanted %s)\n' \
+                "$config_file" "$group" "$key" "${current:-unset}" "$value"
+            drift=$((drift + 1))
+        fi
+    done < "$KCONFIG_SETTINGS_FILE"
+    if [ "$drift" -eq 0 ]; then
+        printf '  [ok] merged KDE settings: %s\n' "$count"
+        return 0
+    fi
+    return 1
+}
+
+cmd_doctor() {
+    local command state dmi value rc=0
+    printf 'z13-niri doctor\n'
+    dmi=$(_read_file /sys/class/dmi/id/product_name unknown)
+    case "$dmi" in
+        *GZ302EA*) printf '  [ok] hardware: %s\n' "$dmi" ;;
+        *) printf '  [warn] untested hardware: %s\n' "$dmi" ;;
+    esac
+
+    for command in busctl cmp dbus-update-activation-environment evtest find \
+        gsettings jq kbuildsycoca6 kreadconfig6 kwriteconfig6 monitor-sensor \
+        niri noctalia notify-send systemctl xdg-mime; do
+        if _have "$command"; then
+            printf '  [ok] %s\n' "$command"
+        else
+            printf '  [missing] %s\n' "$command"
+            rc=1
+        fi
+    done
+
+    _check_managed_dotfiles || rc=1
+    _check_managed_commands || rc=1
+    _check_managed_system_files || rc=1
+    _check_mime_defaults || rc=1
+    _check_kconfig || rc=1
+
+    if niri validate -c "$XDG_CONFIG_DIR/niri/config.kdl" >/dev/null 2>&1; then
+        printf '  [ok] stock Niri configuration validates\n'
+    else
+        printf '  [missing] Niri configuration is invalid\n'
+        rc=1
+    fi
+    if [ "$(command -v niri)" = /usr/bin/niri ] \
+        && systemctl --user show niri.service -p FragmentPath -p DropInPaths 2>/dev/null \
+            | grep -q '^FragmentPath=/usr/lib/systemd/user/niri.service$' \
+        && systemctl --user show niri.service -p DropInPaths 2>/dev/null \
+            | grep -q '^DropInPaths=$'; then
+        printf '  [ok] stock /usr/bin/niri session service\n'
+    else
+        printf '  [missing] niri session service does not use /usr/bin/niri\n'
+        rc=1
+    fi
+    if [ -f "$XDG_CONFIG_DIR/niri/noctalia.kdl" ]; then
+        printf '  [ok] Noctalia-generated Niri colors\n'
+    else
+        printf '  [warn] Noctalia has not generated niri/noctalia.kdl yet\n'
+    fi
+
+    value=$(systemctl --user show-environment 2>/dev/null | grep '^GTK_USE_PORTAL=' || true)
+    if [ "$value" = GTK_USE_PORTAL=1 ]; then
+        printf '  [ok] GTK portal environment propagated\n'
+    else
+        printf '  [missing] GTK_USE_PORTAL is not in the user manager environment\n'
+        rc=1
+    fi
+    if systemctl --user is-active --quiet plasma-xdg-desktop-portal-kde.service; then
+        printf '  [ok] KDE portal backend active\n'
+    else
+        printf '  [missing] KDE portal backend inactive\n'
+        rc=1
+    fi
+    if busctl --user status org.freedesktop.FileManager1 2>/dev/null \
+        | grep -q '^Exe=/usr/bin/dolphin$'; then
+        printf '  [ok] FileManager1 owned by Dolphin\n'
+    else
+        printf '  [missing] FileManager1 is not owned by Dolphin\n'
+        rc=1
+    fi
+    if [ "$(readlink "$XDG_DATA_DIR/color-schemes/Noctalia.colors" 2>/dev/null)" = noctalia.colors ]; then
+        printf '  [ok] KDE Noctalia color-scheme alias\n'
+    else
+        printf '  [missing] KDE Noctalia color-scheme alias\n'
+        rc=1
+    fi
+    if systemctl --user is-enabled mako.service 2>/dev/null | grep -q '^masked$'; then
+        printf '  [ok] Mako masked; Noctalia owns notifications\n'
+    else
+        printf '  [missing] Mako is not masked\n'
+        rc=1
+    fi
+    if [ -x "$HOME/.local/bin/noctalia-sync-gtk3-colors" ] \
+        && [ -x "$HOME/.local/bin/noctalia-sync-sddm-wallpaper" ]; then
+        printf '  [ok] Noctalia synchronization hooks\n'
+    else
+        printf '  [missing] Noctalia synchronization hooks\n'
+        rc=1
+    fi
+    if grep -q 'Math.min(parent.width \* 0.70, 850 \* scaleFactor)' \
+        /usr/share/sddm/themes/sddm-noctalia/Main.qml 2>/dev/null \
+        && grep -q 'family: config.fontFamily || "SF Pro Text"' \
+            /usr/share/sddm/themes/sddm-noctalia/Main.qml 2>/dev/null; then
+        printf '  [ok] SDDM Noctalia local patches\n'
+    else
+        printf '  [missing] SDDM Noctalia local patches\n'
+        rc=1
+    fi
+    if [ -w /usr/share/sddm/themes/sddm-noctalia/theme.conf ] \
+        && [ -w /usr/share/sddm/themes/sddm-noctalia/Assets/current-wallpaper ]; then
+        printf '  [ok] Noctalia can synchronize SDDM palette and wallpaper\n'
+    else
+        printf '  [missing] Noctalia cannot write SDDM palette or wallpaper\n'
+        rc=1
+    fi
+    value=$(gsettings get sm.puri.Squeekboard layout-shape-changes-to-fit-panel 2>/dev/null)
+    if [ "$value" != true ]; then
+        printf '  [drift] Squeekboard layout-shape-changes-to-fit-panel: %s\n' "${value:-unset}"
+        rc=1
+    fi
+    value=$(gsettings get sm.puri.Squeekboard scale-in-horizontal-screen-orientation 2>/dev/null)
+    if [ "$value" != 1.0 ]; then
+        printf '  [drift] Squeekboard horizontal scale: %s\n' "${value:-unset}"
+        rc=1
+    fi
+
+    for state in config-touch.kdl cfg/keybinds-touch.kdl cfg/z13-tablet-native.kdl; do
+        if [ -e "$XDG_CONFIG_DIR/niri/$state" ]; then
+            printf '  [warn] retired touchscreen experiment remains: %s\n' "$state"
+        fi
+    done
+    if { [[ "$OSK_BIN" = */* ]] && [ -x "$OSK_BIN" ]; } \
+        || { [[ "$OSK_BIN" != */* ]] && _have "$OSK_BIN"; }; then
+        printf '  [ok] on-screen keyboard: %s (manual layout: %s)\n' "$OSK_BIN" "$OSK_LAYOUT"
+    else
+        printf '  [missing] on-screen keyboard: %s (rotation still works; OSK does not)\n' "$OSK_BIN"
+        rc=1
+    fi
+    if [ -x "$TABLET_READER" ]; then
+        printf '  [ok] tablet switch reader: %s\n' "$TABLET_READER"
+    else
+        printf '  [missing] tablet switch reader: %s\n' "$TABLET_READER"
+        rc=1
+    fi
+    if [ -x "$GESTURE_BIN" ]; then
+        printf '  [ok] touchscreen gesture reader: %s\n' "$GESTURE_BIN"
+    else
+        printf '  [missing] touchscreen gesture reader: %s\n' "$GESTURE_BIN"
+        rc=1
+    fi
+    if [ -r "$TOUCH_DEVICE" ]; then
+        printf '  [ok] gesture touchscreen: %s\n' "$TOUCH_DEVICE"
+    else
+        printf '  [missing] gesture touchscreen access: %s\n' "$TOUCH_DEVICE"
+        rc=1
+    fi
+
+    if state=$(_query_tablet_mode); then
+        printf '  [ok] SW_TABLET_MODE: %s (%s)\n' "$state" "$TABLET_DEVICE"
+    else
+        printf '  [warn] cannot query %s; startup will use keyboard detection\n' "$TABLET_DEVICE"
+    fi
+    busctl get-property net.hadess.SensorProxy /net/hadess/SensorProxy net.hadess.SensorProxy HasAccelerometer 2>/dev/null \
+        | grep -q true && printf '  [ok] accelerometer exposed by iio-sensor-proxy\n' \
+        || { printf '  [missing] accelerometer unavailable\n'; rc=1; }
+    udevadm info --export-db 2>/dev/null | grep -q 'ID_INPUT_TOUCHSCREEN=1' \
+        && printf '  [ok] ELAN touchscreen\n' || { printf '  [missing] touchscreen\n'; rc=1; }
+    udevadm info --export-db 2>/dev/null | grep -q 'ID_INPUT_TABLET=1' \
+        && printf '  [ok] ELAN stylus digitizer\n' || { printf '  [missing] stylus digitizer\n'; rc=1; }
+    printf '  output: %s; mode: %s; orientation: %s; rotation: %s\n' \
+        "$(_panel)" \
+        "$(_tablet_mode && printf tablet || printf laptop)" \
+        "$(_read_file "$ORIENTATION_FILE" unknown)" \
+        "$(_enabled && printf enabled || printf disabled)"
+    pgrep -f '[z]13-niri autorotate' >/dev/null 2>&1 \
+        && printf '  [ok] autorotate running\n' || printf '  [--] autorotate not running\n'
+    pgrep -f '[z]13-niri tablet-watch' >/dev/null 2>&1 \
+        && printf '  [ok] tablet-watch running\n' || printf '  [--] tablet-watch not running\n'
+    pgrep -f '[z]13-niri osk-watch' >/dev/null 2>&1 \
+        && printf '  [ok] OSK visibility watcher running\n' || printf '  [--] OSK visibility watcher not running\n'
+    pgrep -f '[z]13-niri refresh-watch' >/dev/null 2>&1 \
+        && printf '  [ok] refresh-rate watcher running\n' || printf '  [--] refresh-rate watcher not running\n'
+    pgrep -x lisgd >/dev/null 2>&1 \
+        && printf '  [ok] touchscreen gestures running\n' || printf '  [--] touchscreen gestures not running\n'
+    return "$rc"
+}
+
+cmd_help() {
+    printf '%s\n' \
+        'Usage: z13-niri COMMAND [ARGS]' \
+        '' \
+        'Commands:' \
+        '  autorotate              watch orientation and rotate in tablet mode' \
+        '  tablet-watch            watch the ASUS tablet-mode switch' \
+        '  osk-watch               enforce manual OSK visibility' \
+        '  refresh-watch           select refresh rate when AC power changes' \
+        '  refresh-sync [MODE]     apply auto, ac, or battery refresh rate' \
+        '  gestures                handle touchscreen edge and overview gestures' \
+        '  mode tablet|laptop|sync apply or synchronize tablet mode' \
+        '  rotate-toggle           toggle automatic rotation' \
+        '  keyboard-toggle         manually show or hide the OSK' \
+        '  setup                   reconcile managed desktop configuration' \
+        '  doctor                  report configuration, desktop, and hardware status'
+}
+
+case "${1:-help}" in
+    autorotate) cmd_autorotate ;;
+    tablet-watch) cmd_tablet_watch ;;
+    osk-watch) cmd_osk_watch ;;
+    refresh-watch) cmd_refresh_watch ;;
+    refresh-sync) shift; cmd_refresh_sync "$@" ;;
+    gestures) cmd_gestures ;;
+    mode) shift; cmd_mode "$@" ;;
+    rotate-toggle) cmd_rotate_toggle ;;
+    keyboard-toggle) cmd_keyboard_toggle ;;
+    setup) cmd_setup ;;
+    doctor) cmd_doctor ;;
+    help|-h|--help) cmd_help ;;
+    *) printf 'z13-niri: unknown command: %s\n' "$1" >&2; exit 2 ;;
+esac

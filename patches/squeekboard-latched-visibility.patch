@@ -1,0 +1,107 @@
+diff --git a/src/state.rs b/src/state.rs
+index 6034147..cf5bef0 100644
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -129,6 +129,26 @@ pub mod visibility {
+     }
+ }
+ 
++fn forced_content_purpose() -> ContentPurpose {
++    use ContentPurpose::*;
++    match std::env::var("SQUEEKBOARD_FORCE_LAYOUT").as_deref() {
++        Ok("alpha") => Alpha,
++        Ok("digits") => Digits,
++        Ok("number") => Number,
++        Ok("phone") => Phone,
++        Ok("url") => Url,
++        Ok("email") => Email,
++        Ok("name") => Name,
++        Ok("password") => Password,
++        Ok("pin") => Pin,
++        Ok("date") => Date,
++        Ok("time") => Time,
++        Ok("datetime") => Datetime,
++        Ok("terminal") => Terminal,
++        _ => Normal,
++    }
++}
++
+ /// The outwardly visible state.
+ #[derive(Clone, Debug)]
+ pub struct Outcome {
+@@ -296,26 +316,22 @@ impl Application {
+                     im: InputMethod::Active(new_im),
+                     ..self
+                 },
+-                // For changes in active state, remove user's visibility override.
+-                // Both cases spelled out explicitly, rather than by the wildcard,
+-                // to not lose the notion that it's the opposition that matters
++                // A D-Bus visibility request is a manual latch. Input-method
++                // activation must not override the user's explicit choice.
+                 (InputMethod::InactiveSince(_old), InputMethod::Active(new_im), _)
+                 => Self {
+                     im: InputMethod::Active(new_im),
+-                    visibility_override: visibility::State::NotForced,
+                     ..self
+                 },
+                 // Avoid triggering animation when old state was forced hidden
+                 (InputMethod::Active(_old), InputMethod::InactiveSince(_since), visibility::State::ForcedHidden)
+                 => Self {
+                     im: InputMethod::InactiveSince(now - animation::HIDING_TIMEOUT * 2),
+-                    visibility_override: visibility::State::NotForced,
+                     ..self
+                 },
+                 (InputMethod::Active(_old), InputMethod::InactiveSince(since), _)
+                 => Self {
+                     im: InputMethod::InactiveSince(since),
+-                    visibility_override: visibility::State::NotForced,
+                     ..self
+                 },
+                 // This is a weird case, there's no need to update an inactive state.
+@@ -496,9 +512,13 @@ impl ActorState for Application {
+                             kind: arrangement,
+                             name: layout_name,
+                             overlay_name: overlay,
+-                            purpose: match self.im {
+-                                InputMethod::Active(InputMethodDetails { purpose, .. }) => purpose,
+-                                InputMethod::InactiveSince(_) => ContentPurpose::Normal,
++                            purpose: if self.visibility_override == visibility::State::ForcedVisible {
++                                forced_content_purpose()
++                            } else {
++                                match self.im {
++                                    InputMethod::Active(InputMethodDetails { purpose, .. }) => purpose,
++                                    InputMethod::InactiveSince(_) => ContentPurpose::Normal,
++                                }
+                             },
+                         }
+                     };
+@@ -694,15 +714,25 @@ pub mod test {
+         );
+         
+         now += Duration::from_secs(1);
+-        let state = state.apply_event(Event::InputMethod(InputMethod::Active(imdetails_new())), now);
++        let mut details = imdetails_new();
++        details.purpose = ContentPurpose::Url;
++        let state = state.apply_event(Event::InputMethod(InputMethod::Active(details)), now);
++        assert_matches!(
++            state.get_outcome(now).panel,
++            animation::Outcome::Visible {
++                contents: animation::Contents { purpose: ContentPurpose::Normal, .. },
++                ..
++            },
++            "Input purpose changed a manually forced layout",
++        );
+         now += Duration::from_secs(1);
+         let state = state.apply_event(Event::InputMethod(InputMethod::InactiveSince(now)), now);
+         now += Duration::from_secs(1);
+ 
+-        assert_eq!(
++        assert_matches!(
+             state.get_outcome(now).panel,
+-            animation::Outcome::Hidden,
+-            "Failed to release forced visibility: {:?}",
++            animation::Outcome::Visible{..},
++            "Input-method changes overrode forced visibility: {:?}",
+             now.saturating_duration_since(start),
+         );
+     }

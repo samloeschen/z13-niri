@@ -1,0 +1,4 @@
+// Startup applications and session environment propagation.
+
+    spawn-at-startup "noctalia"
+    spawn-sh-at-startup "dbus-update-activation-environment --systemd GTK_MODULES GTK_USE_PORTAL QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_WAYLAND_DISABLE_WINDOWDECORATION"

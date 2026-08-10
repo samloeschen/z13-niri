@@ -1,0 +1,18 @@
+# file|group|key|value
+kdeglobals|General|BrowserApplication|helium.desktop
+kdeglobals|General|ColorScheme|Noctalia
+kdeglobals|General|TerminalApplication|/usr/bin/ghostty --gtk-single-instance=true
+kdeglobals|General|TerminalService|com.mitchellh.ghostty.desktop
+kdeglobals|General|XftAntialias|true
+kdeglobals|General|XftHintStyle|hintmedium
+kdeglobals|General|XftSubPixel|rgb
+kdeglobals|General|fixed|Berkeley Mono,9,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0
+kdeglobals|General|font|SF Pro Text,9,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0
+kdeglobals|General|menuFont|SF Pro Text,9,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0
+kdeglobals|General|smallestReadableFont|SF Pro Text,7,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0
+kdeglobals|General|toolBarFont|SF Pro Text,9,-1,5,400,0,0,0,0,0,0,0,0,0,0,1,,0,0
+kdeglobals|KDE|AnimationDurationFactor|0.7071067811865475
+kdeglobals|KDE|LookAndFeelPackage|org.kde.breezedark.desktop
+kdeglobals|KDE|contrast|4
+kdeglobals|KDE|frameContrast|0.2
+kded6rc|Module-gtkconfig|autoload|false

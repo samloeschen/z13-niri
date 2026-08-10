@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-3.0"
+source_file="$config_dir/noctalia.css"
+target_file="$config_dir/colors.css"
+
+[ -r "$source_file" ] || exit 0
+
+temporary_file="$target_file.tmp.$$"
+cp "$source_file" "$temporary_file"
+mv "$temporary_file" "$target_file"

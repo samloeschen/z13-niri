@@ -1,0 +1,22 @@
+[shell]
+polkit_agent = true
+
+[hooks]
+colors_changed = ["sleep 1; noctalia-sync-gtk3-colors"]
+wallpaper_changed = ["noctalia-sync-sddm-wallpaper"]
+
+[theme.templates.user.sublime_text_color_scheme]
+input_path = "templates/sublime-text/Noctalia.sublime-color-scheme"
+output_path_dynamic = "bash '{{ config_dir }}/templates/sublime-text/output-path.sh' 'Noctalia.sublime-color-scheme'"
+index = 10
+
+[theme.templates.user.sublime_text_ui_theme]
+input_path = "templates/sublime-text/Noctalia.sublime-theme"
+output_path_dynamic = "bash '{{ config_dir }}/templates/sublime-text/output-path.sh' 'Noctalia.sublime-theme'"
+index = 20
+
+[theme.templates.user.sddm_noctalia]
+input_path = "/usr/share/sddm/themes/sddm-noctalia/template.conf"
+output_path = "/usr/share/sddm/themes/sddm-noctalia/theme.conf"
+post_hook = "noctalia-sync-sddm-wallpaper"
+index = 30

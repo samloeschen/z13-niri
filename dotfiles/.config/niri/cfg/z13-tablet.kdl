@@ -1,0 +1,6 @@
+// ROG Flow Z13 tablet integration.
+spawn-at-startup "z13-niri" "autorotate"
+spawn-at-startup "z13-niri" "tablet-watch"
+spawn-at-startup "z13-niri" "osk-watch"
+spawn-at-startup "z13-niri" "refresh-watch"
+spawn-at-startup "z13-niri" "gestures"
